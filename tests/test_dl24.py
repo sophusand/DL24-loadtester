@@ -12,10 +12,10 @@ import dl24_cli
 import dl24p_control.client as client_module
 from dl24p_control import CsvLog, DL24Client, DL24Error, MpptConfig, PerturbObserve, run_mppt
 from dl24p_control.client import StreamParser, packet_crc, parse_report
-from fake_dl24 import FakeDL24
+from dl24p_control.simulator import FakeDL24
 
 ROOT = Path(__file__).parent.parent
-# Rigtig pakke optaget fra en DL24 (fra esphome-atorch-dl24)
+# Real packet recorded from a DL24 (from esphome-atorch-dl24)
 REAL = bytes.fromhex("ff550102000020004e200013fa00000011000000000000000025000221 1a3c0000000009".replace(" ", ""))
 FAST = dict(settle_s=0.0, seconds=1.5)
 
@@ -98,7 +98,7 @@ def test_mppt_buttons(use):
 
 
 def test_mppt_resistive_source():
-    """Generator-lignende kilde: 20 V bag 5 ohm har maksimum 20 W ved 2 A."""
+    """Generator-like source: 20 V behind 5 ohm peaks at 20 W at 2 A."""
     algo = PerturbObserve(MpptConfig(), 6.0)
     i = algo.setpoint
     for _ in range(200):
@@ -133,7 +133,7 @@ def test_config_rejects(bad):
 def test_over_temperature_turns_off(use):
     dev = use()
     dev.temp = 80
-    with pytest.raises(DL24Error, match="For varm"):
+    with pytest.raises(DL24Error, match="Too hot"):
         with_client(lambda c: run_mppt(c, MpptConfig(**FAST), lambda s: None))
     assert not dev.on
 
@@ -146,7 +146,7 @@ def test_stale_data_is_an_error(use):
         dev.silent = True
         await c.next_reading(timeout=0.2)
         await c.next_reading(timeout=0.2)
-    with pytest.raises(DL24Error, match="Ingen ny måling"):
+    with pytest.raises(DL24Error, match="No new reading"):
         with_client(job)
 
 
@@ -155,7 +155,7 @@ def test_lost_connection_warns(use):
 
     def cut(sample):
         dev.lost = True
-    with pytest.raises(DL24Error, match="STADIG TÆNDT"):
+    with pytest.raises(DL24Error, match="STILL BE ON"):
         with_client(lambda c: run_mppt(c, MpptConfig(**FAST), cut))
 
 
@@ -170,9 +170,9 @@ def test_csv_never_overwrites(tmp_path):
 def test_ctrl_c_turns_off_and_returns_to_menu():
     code = textwrap.dedent("""
         import builtins, sys
-        sys.path[:0] = ['tests', '.']
+        sys.path.insert(0, '.')
         import dl24p_control.client as c, dl24_easy as e
-        from fake_dl24 import FakeDL24
+        from dl24p_control.simulator import FakeDL24
         d = FakeDL24(); c.BleakClient = d.bleak_client
         a = iter(['7', '0', '', '', '', '', '9'])
         builtins.input = lambda p='': next(a)
@@ -182,7 +182,7 @@ def test_ctrl_c_turns_off_and_returns_to_menu():
     p = subprocess.Popen([sys.executable, "-u", "-c", code], cwd=ROOT, stdout=subprocess.PIPE, text=True,
                          env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     seen = ""
-    while "mål" not in seen:
+    while "target" not in seen:
         line = p.stdout.readline()
         assert line, seen
         seen += line

@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DL24P</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>DL24P</h1>
+  <span id="conn" class="state">Not connected</span>
+  <span id="demo" class="tag" hidden>Demo, simulated device</span>
+  <span id="mode" class="mode"></span>
+  <button id="off" class="danger" data-act="off" disabled>Turn load off</button>
+</header>
+
+<div id="alarm" class="alarm" role="alert" hidden></div>
+<div id="error" class="error" role="alert" hidden><span></span><button type="button" aria-label="Dismiss">Dismiss</button></div>
+
+<main>
+  <aside>
+    <section>
+      <h2>Device</h2>
+      <div id="disconnected">
+        <button id="scan" class="primary wide">Scan for devices</button>
+        <ul id="devices"></ul>
+        <form id="manual">
+          <label for="address">Bluetooth address</label>
+          <div class="join"><input id="address" autocomplete="off" spellcheck="false"><button>Connect</button></div>
+        </form>
+      </div>
+      <div id="connected" hidden>
+        <p id="device-address" class="address"></p>
+        <button class="wide" data-act="disconnect">Disconnect</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Load</h2>
+      <p id="drawing" class="state">No reading</p>
+      <form id="current">
+        <label for="amps">Current, A</label>
+        <div class="join">
+          <button type="button" data-step="-0.1" aria-label="Decrease by 0.1 A">−</button>
+          <input id="amps" inputmode="decimal" value="0.5">
+          <button type="button" data-step="0.1" aria-label="Increase by 0.1 A">+</button>
+          <button id="set">Set</button>
+        </div>
+      </form>
+      <p id="nodirect" class="hint" hidden>This device does not accept direct current settings. Use the buttons on the device.</p>
+      <button id="on" class="wide" data-act="on">Turn load on</button>
+    </section>
+
+    <section>
+      <h2>Test</h2>
+      <div class="segments" role="radiogroup" aria-label="Test type">
+        <label><input type="radio" name="test" value="monitor" checked><span>Monitor</span></label>
+        <label><input type="radio" name="test" value="mppt"><span>MPPT</span></label>
+      </div>
+      <p id="about" class="hint"></p>
+      <div id="mppt-fields" hidden>
+        <div class="grid">
+          <label>Max current, A<input id="max_current" inputmode="decimal" value="5"></label>
+          <label>Max power, W<input id="max_power" inputmode="decimal" value="140"></label>
+          <label>Max temp, °C<input id="max_temp" inputmode="decimal" value="75"></label>
+          <label>Duration, s<input id="seconds" inputmode="decimal" placeholder="No limit"></label>
+        </div>
+        <details>
+          <summary>Tuning</summary>
+          <div class="grid">
+            <label>Step, A<input id="step" inputmode="decimal" value="0.05"></label>
+            <label>Start, A<input id="start" inputmode="decimal" value="0.1"></label>
+            <label>Deadband, W<input id="deadband" inputmode="decimal" value="0.05"></label>
+            <label>Min voltage, V<input id="min_voltage" inputmode="decimal" placeholder="Auto"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="buttons">Control with plus/minus buttons</label>
+        </details>
+      </div>
+      <label class="check"><input type="checkbox" id="save">Save to CSV file</label>
+      <input id="csv" aria-label="CSV file name" hidden>
+      <div class="pair">
+        <button id="run" class="primary">Start</button>
+        <button id="stop" data-act="stop">Stop</button>
+      </div>
+    </section>
+  </aside>
+
+  <div class="board">
+    <dl class="stats">
+      <div><dt>Temperature</dt><dd id="s-temp">–</dd></div>
+      <div><dt>Peak power</dt><dd id="s-peak">–</dd></div>
+      <div><dt>Energy</dt><dd id="s-wh">–</dd></div>
+      <div><dt>Charge</dt><dd id="s-ah">–</dd></div>
+      <div><dt>Elapsed</dt><dd id="s-time">–</dd></div>
+    </dl>
+
+    <div class="bar">
+      <div class="segments" role="radiogroup" aria-label="View">
+        <label><input type="radio" name="view" value="time" checked><span>Over time</span></label>
+        <label><input type="radio" name="view" value="curve"><span>Power curve</span></label>
+        <label><input type="radio" name="view" value="table"><span>Table</span></label>
+      </div>
+      <label class="range" id="range-label">Show
+        <select id="range"><option value="60">Last minute</option><option value="300">Last 5 minutes</option><option value="0" selected>Whole test</option></select>
+      </label>
+      <button id="export">Export CSV</button>
+    </div>
+
+    <div id="view-time" class="view">
+      <div class="strip" data-key="v"><div class="read"><h3>Voltage</h3><p><b>–</b><span>V</span></p><small></small></div><svg role="img" aria-label="Voltage over time"></svg></div>
+      <div class="strip" data-key="a"><div class="read"><h3>Current</h3><p><b>–</b><span>A</span></p><small></small></div><svg role="img" aria-label="Current over time"></svg></div>
+      <div class="strip" data-key="w"><div class="read"><h3>Power</h3><p><b>–</b><span>W</span></p><small></small></div><svg role="img" aria-label="Power over time"></svg></div>
+    </div>
+    <div id="view-curve" class="view" hidden><svg id="curve" role="img" aria-label="Power against voltage"></svg></div>
+    <div id="view-table" class="view" hidden>
+      <table><thead><tr><th>Time, s</th><th>Voltage, V</th><th>Current, A</th><th>Power, W</th><th>Temp, °C</th><th>Target, A</th></tr></thead><tbody></tbody></table>
+    </div>
+
+    <details class="log"><summary>Log <span id="last"></span></summary><pre id="log"></pre></details>
+  </div>
+</main>
+<div id="tip" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

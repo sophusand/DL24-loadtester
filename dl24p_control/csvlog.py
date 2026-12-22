@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 class CsvLog:
-    """Skriver målinger til en ny fil. Overskriver eller blander aldrig gamle data."""
+    """Writes readings to a new file. Never overwrites or mixes in old data."""
 
     HEADER = ["time", "t_s", "voltage_v", "current_a", "power_w", "temp_c", "setpoint_a"]
 

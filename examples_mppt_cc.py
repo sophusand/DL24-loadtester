@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Eksempel: brug biblioteket fra dit eget program.
+"""Example: use the library from your own program.
 
-    python examples_mppt_cc.py ADRESSE
+    python examples_mppt_cc.py ADDRESS
 """
 
 import asyncio

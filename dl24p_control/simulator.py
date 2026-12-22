@@ -1,9 +1,9 @@
-"""Simuleret DL24P med et solpanel (Voc 21 V, Isc 5 A, ca. 83 W)."""
+"""Simulated DL24P connected to a solar panel (Voc 21 V, Isc 5 A, about 83 W)."""
 
 import asyncio
 import math
 
-from dl24p_control.client import packet_crc
+from .client import packet_crc
 
 
 class FakeDL24:

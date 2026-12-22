@@ -1,9 +1,9 @@
-"""BLE-klient til Atorch DL24P.
+"""BLE client for the Atorch DL24P.
 
-Enheden taler to protokoller på samme forbindelse:
+The device speaks two protocols over the same connection:
 
-* Atorch: en 36-byte statusrapport ca. hvert sekund, plus "tryk på knap".
-* PX100:  sæt strøm, tænd/sluk og aflæs mV/mA direkte.
+* Atorch: a 36-byte status report about once a second, plus "press a button".
+* PX100:  set the current, switch on/off and read mV/mA directly.
 """
 
 import asyncio
@@ -16,16 +16,16 @@ from bleak import BleakClient, BleakScanner
 REPORT_UUID = "0000FFE1-0000-1000-8000-00805F9B34FB"
 COMMAND_UUID = "0000FFE2-0000-1000-8000-00805F9B34FB"
 
-# Under denne strøm regner vi loaden som slukket, når PX100 ikke kan spørges.
+# Below this current the load counts as off when PX100 cannot be queried.
 OFF_CURRENT_A = 0.02
 
 
 class DL24Error(RuntimeError):
-    """Fælles fejltype for DL24P."""
+    """Common error type for the DL24P."""
 
 
 class NoReply(DL24Error):
-    """Enheden svarede ikke på en PX100-kommando."""
+    """The device did not answer a PX100 command."""
 
 
 def packet_crc(payload_without_header_and_crc: bytes) -> int:
@@ -39,7 +39,7 @@ class DL24Reading:
     current: float
     power: float
     temperature: int
-    seq: int = 0  # tæller op for hver ny rapport
+    seq: int = 0  # increments with every new report
     timestamp: float = field(default_factory=monotonic)
 
     @property
@@ -48,7 +48,7 @@ class DL24Reading:
 
 
 class DL24Commands:
-    # Fra Atorchs egen E-test-app. DL24P ignorerer 0x11 og 0x12.
+    # From Atorch's own E-test app. The DL24P ignores 0x11 and 0x12.
     PLUS = 0x33
     MINUS = 0x34
     SETUP = 0x31
@@ -68,7 +68,7 @@ class PX100:
 
 
 def parse_report(frame: bytes, seq: int = 0) -> Optional[DL24Reading]:
-    """Oversæt en rapport. Returnerer None ved forkert format eller checksum."""
+    """Decode a report. Returns None if the format or checksum is wrong."""
     if len(frame) != 36 or frame[:3] != b"\xff\x55\x01":
         return None
     if packet_crc(frame[2:-1]) != frame[-1]:
@@ -89,10 +89,10 @@ def parse_report(frame: bytes, seq: int = 0) -> Optional[DL24Reading]:
 
 
 class StreamParser:
-    """Deler byte-strømmen op i rapporter og PX100-svar.
+    """Splits the byte stream into reports and PX100 replies.
 
-    BLE kan dele pakker hvor som helst, så der søges efter headere i stedet
-    for at stole på, at en notifikation starter med en ny pakke.
+    BLE can split packets anywhere, so this searches for headers instead of
+    relying on a notification starting with a new packet.
     """
 
     def __init__(self):
@@ -102,7 +102,7 @@ class StreamParser:
         self.bad_frames = 0
 
     def feed(self, payload: bytes) -> list[tuple[str, int]]:
-        """Returnerer PX100-svar som ("ack", 0) eller ("value", tal)."""
+        """Returns PX100 replies as ("ack", 0) or ("value", number)."""
         self.buffer.extend(payload)
         replies: list[tuple[str, int]] = []
         buf = self.buffer
@@ -122,8 +122,8 @@ class StreamParser:
                 frame = bytes(buf[:size])
                 if packet_crc(frame[2:-1]) != frame[-1]:
                     self.bad_frames += 1
-                    # Bytes er tabt: spring til næste header, så indholdet af
-                    # den ødelagte pakke ikke læses som et svar.
+                    # Bytes were lost: skip to the next header so the contents of
+                    # the broken packet are not read as a reply.
                     nxt = buf.find(b"\xff\x55", 2)
                     del buf[: nxt if nxt > 0 else size]
                     continue
@@ -150,13 +150,13 @@ class DL24Client:
     def __init__(self, address: str, default_device_type: int = 0x02):
         self.address = address
         self.default_device_type = default_device_type
-        self.px100: Optional[bool] = None  # None = ikke undersøgt endnu
+        self.px100: Optional[bool] = None  # None = not checked yet
         self._client: Optional[BleakClient] = None
         self._parser = StreamParser()
         self._replies: asyncio.Queue = asyncio.Queue()
         self._lock = asyncio.Lock()
 
-    # --- forbindelse ---------------------------------------------------
+    # --- connection ----------------------------------------------------
 
     @staticmethod
     async def scan(timeout: float = 8.0) -> list[tuple[str, str]]:
@@ -202,7 +202,7 @@ class DL24Client:
         for reply in self._parser.feed(bytes(payload)):
             self._replies.put_nowait(reply)
 
-    # --- aflæsning -----------------------------------------------------
+    # --- reading -------------------------------------------------------
 
     @property
     def latest(self) -> Optional[DL24Reading]:
@@ -213,23 +213,23 @@ class DL24Client:
         return self._parser.bad_frames
 
     async def next_reading(self, after_seq: Optional[int] = None, timeout: float = 5.0) -> DL24Reading:
-        """Vent på en ny rapport. Gamle målinger bliver aldrig genbrugt."""
+        """Wait for a new report. Old readings are never reused."""
         seq = self._parser.seq if after_seq is None else after_seq
         deadline = monotonic() + timeout
         while self._parser.seq <= seq:
             if not self.connected:
-                raise DL24Error("Mistede Bluetooth-forbindelsen")
+                raise DL24Error("Lost the Bluetooth connection")
             if monotonic() > deadline:
-                hint = f" ({self.bad_frames} ødelagte pakker)" if self.bad_frames else ""
-                raise DL24Error(f"Ingen ny måling i {timeout:.0f} s{hint}")
+                hint = f" ({self.bad_frames} corrupt packets)" if self.bad_frames else ""
+                raise DL24Error(f"No new reading for {timeout:.0f} s{hint}")
             await asyncio.sleep(0.02)
         return self._parser.latest
 
-    # --- rå kommandoer -------------------------------------------------
+    # --- raw commands --------------------------------------------------
 
     async def _write(self, packet: bytes):
         if not self.connected:
-            raise DL24Error("Ikke forbundet til DL24P")
+            raise DL24Error("Not connected to the DL24P")
         await self._client.write_gatt_char(COMMAND_UUID, packet, response=False)
 
     def _build_packet(self, command: int, value: int = 0, device_type: Optional[int] = None) -> bytes:
@@ -238,7 +238,7 @@ class DL24Client:
         return b"\xff\x55" + body + bytes([packet_crc(body)])
 
     async def press(self, command: int):
-        """Tryk på en af enhedens knapper."""
+        """Press one of the buttons on the device."""
         async with self._lock:
             await self._write(self._build_packet(command))
             await asyncio.sleep(0.1)
@@ -257,7 +257,7 @@ class DL24Client:
                     break
                 if got == kind:
                     return value
-        raise NoReply(f"Intet svar på PX100-kommando 0x{cmd:02x}")
+        raise NoReply(f"No reply to PX100 command 0x{cmd:02x}")
 
     async def query(self, cmd: int, tries: int = 3) -> int:
         for attempt in range(tries):
@@ -268,7 +268,7 @@ class DL24Client:
                     raise
 
     async def probe_px100(self) -> bool:
-        """Undersøg (kun aflæsning) om enheden svarer på PX100 over BLE."""
+        """Check (read-only) whether the device answers PX100 over BLE."""
         if self.px100 is None:
             try:
                 await self.query(PX100.GET_OUTPUT)
@@ -283,52 +283,52 @@ class DL24Client:
             try:
                 await self._px100(set_cmd, d1, d2)
             except NoReply:
-                pass  # aflæsningen herunder afgør, om det lykkedes
+                pass  # the read-back below decides whether it worked
             try:
                 actual = await self._px100(get_cmd)
             except NoReply:
                 continue
             if actual == expected:
                 return
-        raise DL24Error(f"Kunne ikke sætte {what} (ønsket {expected}, aflæst {actual})")
+        raise DL24Error(f"Could not set {what} (wanted {expected}, read back {actual})")
 
-    # --- styring -------------------------------------------------------
+    # --- control -------------------------------------------------------
 
     async def set_current(self, amps: float):
-        """Sæt CC-strømmen direkte i trin på 0,01 A. Kræver PX100."""
+        """Set the CC current directly in steps of 0.01 A. Requires PX100."""
         raw = round(amps * 100)
         if not 0 <= raw <= 2500:
-            raise ValueError("Strømmen skal være mellem 0 og 25 A")
+            raise ValueError("Current must be between 0 and 25 A")
         if not await self.probe_px100():
-            raise DL24Error("Enheden svarer ikke på PX100, så strømmen kan ikke sættes direkte")
+            raise DL24Error("The device does not answer PX100, so the current cannot be set directly")
         await self._set_verified(
-            PX100.SET_CURRENT, PX100.GET_SET_CURRENT, raw // 100, raw % 100, raw, "strøm (10 mA)"
+            PX100.SET_CURRENT, PX100.GET_SET_CURRENT, raw // 100, raw % 100, raw, "current (10 mA units)"
         )
 
     async def set_output(self, on: bool):
-        """Tænd eller sluk, og kontrollér at det skete."""
+        """Switch on or off, and verify that it happened."""
         if await self.probe_px100():
             await self._set_verified(
                 PX100.SET_OUTPUT, PX100.GET_OUTPUT, int(on), 0, int(on), "output"
             )
             return
 
-        # Uden PX100 findes kun en toggle-knap. Så må tilstanden aflæses på strømmen.
+        # Without PX100 there is only a toggle button, so the state is inferred from the current.
         reading = await self.next_reading()
         for _ in range(3):
             if (reading.current > OFF_CURRENT_A) == on:
                 return
             await self.press(DL24Commands.ENTER)
-            # Første rapport kan være målt før trykket virkede.
+            # The first report may have been measured before the press took effect.
             reading = await self.next_reading()
             reading = await self.next_reading()
             if on and reading.current <= OFF_CURRENT_A:
-                break  # flere tryk kunne slukke igen
+                break  # more presses could switch it off again
         if (reading.current > OFF_CURRENT_A) != on:
-            raise DL24Error(f"Kunne ikke bekræfte at loaden er {'tændt' if on else 'slukket'}")
+            raise DL24Error(f"Could not confirm that the load is {'on' if on else 'off'}")
 
     async def measure(self) -> tuple[float, float]:
-        """Volt og ampere. PX100 giver mV-opløsning, rapporten kun 0,1 V."""
+        """Volts and amps. PX100 gives mV resolution, the report only 0.1 V."""
         if await self.probe_px100():
             return await self.query(PX100.GET_MV) / 1000, await self.query(PX100.GET_MA) / 1000
         reading = await self.next_reading()

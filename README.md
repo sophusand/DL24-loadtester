@@ -1,84 +1,109 @@
 # DL24P Control Kit v2
 
-Styr og aflæs en Atorch DL24P over Bluetooth fra Python, med menu, web-GUI, kommandolinje og MPPT.
+Control and read an Atorch DL24P over Bluetooth from Python, with a desktop app, terminal menu, command line and MPPT.
 
-## Kom i gang (macOS)
+![The DL24P app during an MPPT test](docs/app.png)
+
+## Getting started (macOS)
 
 ```bash
-git clone https://github.com/sophusand/DL24-loadtester
+git clone -b v2 https://github.com/sophusand/DL24-loadtester
 cd DL24-loadtester
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python dl24_gui.py
+```
+
+Or double-click `DL24P.command`, which installs what it needs and starts the app.
+
+Requires Python 3.10 or newer. On macOS the address is a long UUID, not `AA:BB:...`.
+The first time, macOS asks for permission to use Bluetooth.
+
+## The app
+
+```bash
+python dl24_gui.py            # in its own window
+python dl24_gui.py --browser  # in the web browser
+python dl24_gui.py --demo     # with a simulated DL24P, no hardware needed
+```
+
+- Live voltage, current and power graphs. Hover to read exact values.
+- Power curve with the maximum power point marked, and a table of readings.
+- Peak power, energy (Wh), charge (mAh) and temperature.
+- Save a test to CSV while it runs, or export the readings on screen to Downloads.
+- **Turn load off** is always visible at the top.
+
+Closing the window stops MPPT and turns the load off. If you turned the load on manually, it stays on
+when you close the app or disconnect.
+
+## Test your DL24P first
+
+v2 prefers PX100 commands, which set the current directly. Control has only been tested against a
+simulator, so check that your device answers them over Bluetooth:
+
+```bash
 python dl24_cli.py scan
+python dl24_cli.py px100-test --address ADDRESS          # read-only
+python dl24_cli.py px100-test --address ADDRESS --write  # also sets the current briefly (load off)
 ```
 
-Kræver Python 3.10 eller nyere. På macOS er adressen et langt UUID, ikke `AA:BB:...`.
+If that does not work, use MPPT with `--buttons` (in the app: Tuning, "Control with plus/minus
+buttons"). It then controls with plus and minus, and the step is the digit the cursor is on.
 
-## Test din DL24P først
+## Programs
 
-v2 styrer helst med PX100-kommandoer, som sætter strømmen direkte. De er kun testet mod en
-simulator, så kontrollér, at din enhed svarer på dem over Bluetooth:
-
-```bash
-python dl24_cli.py px100-test --address ADRESSE          # aflæser kun
-python dl24_cli.py px100-test --address ADRESSE --write  # sætter også strømmen kort (load slukket)
-```
-
-Virker det ikke, så brug MPPT med `--buttons`. Så styres der med plus og minus, og skridtet er det
-ciffer, markøren står på.
-
-## Programmer
-
-| Fil | Brug |
+| File | Use |
 |---|---|
-| `dl24_gui.py` | Web-GUI, normalt på http://127.0.0.1:8724 (adressen vises i terminalen) |
-| `dl24_easy.py` | Menu i terminalen |
-| `dl24_cli.py` | Kommandoer: `scan`, `monitor`, `on`, `off`, `set-current`, `mppt`, `px100-test` |
-| `examples_mppt_cc.py` | Eksempel på at bruge biblioteket |
+| `dl24_gui.py` | Desktop app |
+| `dl24_easy.py` | Terminal menu |
+| `dl24_cli.py` | Commands: `scan`, `monitor`, `on`, `off`, `set-current`, `mppt`, `px100-test` |
+| `live_test.py` | Read-only check against a real DL24P |
+| `examples_mppt_cc.py` | Example of using the library |
 
 ```bash
-python dl24_cli.py monitor --address ADRESSE --csv test.csv
-python dl24_cli.py off --address ADRESSE
-python dl24_cli.py mppt --address ADRESSE --max-current 3 --max-power 50 --seconds 120
+python dl24_cli.py monitor --address ADDRESS --csv test.csv
+python dl24_cli.py off --address ADDRESS
+python dl24_cli.py mppt --address ADDRESS --max-current 3 --max-power 50 --seconds 120
 ```
 
 ## MPPT
 
-Sæt DL24P i **CC-mode** på selve enheden først. Programmet kan ikke aflæse, hvilken mode den står i.
+Set the DL24P to **CC mode** on the device itself first. The program cannot read which mode it is in.
 
-1. Loaden slukkes, og tomgangsspændingen måles.
-2. Strømmen starter på 0,10 A og ændres et skridt efter hver måling.
-3. Falder effekten mere end deadband, vendes retningen.
-4. Falder spændingen under 30 % af tomgang, sænkes strømmen hurtigt.
+1. The load is switched off and the open-circuit voltage is measured.
+2. The current starts at 0.10 A and changes by one step after each reading.
+3. If power drops by more than the deadband, the direction reverses.
+4. If voltage drops below 30% of open circuit, the current is reduced quickly.
 
-Loaden slukkes ved stop, Ctrl+C, fejl og for høj temperatur. Standardgrænserne er 5 A, 140 W og
-75 °C. Sæt dem efter din kilde.
+The load is switched off on stop, Ctrl+C, errors and over-temperature. The default limits are 5 A,
+140 W and 75 °C. Set them to suit your source.
 
-**Hold øje med loaden, når den kører.** Mistes Bluetooth-forbindelsen, eller går computeren ned, kan
-programmet ikke slukke den. Sæt derfor også en cutoff-spænding på selve enheden.
+**Keep an eye on the load while it runs.** If the Bluetooth connection is lost or the computer
+crashes, the program cannot switch it off. Also set a cutoff voltage on the device itself.
 
-En 3-faset generator skal have en ensretter foran, da DL24P kun kan belaste DC.
+A 3-phase generator needs a rectifier in front, as the DL24P can only load DC.
 
-## Nyt i v2
+## New in v2
 
-- MPPT starter af sig selv og går ikke i stå inden for deadband.
-- `on` og `off` tænder og slukker rigtigt i stedet for at toggle, og resultatet kontrolleres.
-- MPPT slukker altid loaden og har grænser for strøm, effekt, temperatur og spænding.
-- Målinger med forkert checksum og gamle målinger bliver ikke brugt.
-- GUI'en har én fast forbindelse, så to jobs ikke kan køre samtidig, og grafen virker uden internet.
-- Ctrl+C går tilbage til menuen.
-- CSV-filer overskrives ikke. Kolonnerne er ændret: `time` og `setpoint_a` er nye, `crc_ok` er væk.
-- `quick-on` og `quick-off` virker stadig, men er nu rigtig tænd og sluk.
+- New desktop app in its own window, with a demo mode. Everything is in English.
+- MPPT starts by itself and does not get stuck inside the deadband.
+- `on` and `off` really switch on and off instead of toggling, and the result is verified.
+- MPPT always switches the load off and has limits for current, power, temperature and voltage.
+- Readings with a bad checksum and old readings are not used.
+- The app has a single connection, so two jobs cannot run at once, and it works without internet.
+- Ctrl+C returns to the menu.
+- CSV files are not overwritten. The columns have changed: `time` and `setpoint_a` are new, `crc_ok` is gone.
+- `quick-on` and `quick-off` still work, but are now true on and off.
 
-## Test
+## Tests
 
 ```bash
 pip install pytest
 pytest
 ```
 
-Testene kører mod en simuleret DL24P, så de kræver ingen hardware.
+The tests run against a simulated DL24P, so they need no hardware.
 
-Protokollen er dokumenteret af [improwis.com](https://www.improwis.com/projects/sw_dl24/) og
+The protocol is documented by [improwis.com](https://www.improwis.com/projects/sw_dl24/) and
 [esphome-atorch-dl24](https://github.com/syssi/esphome-atorch-dl24).
