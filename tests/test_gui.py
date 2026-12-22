@@ -57,3 +57,13 @@ def test_errors_and_foreign_pages(gui):
     assert not dev.on
     assert http.post("/api/on", data="x", base_url="http://127.0.0.1:8765").status_code == 415
     assert http.post("/api/on", json={}, base_url="http://evil.example").status_code == 403
+
+
+def test_busy_port_is_skipped():
+    import socket
+    import dl24_gui
+    first = dl24_gui.free_port()
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", first))
+        other.listen()
+        assert dl24_gui.free_port() > first

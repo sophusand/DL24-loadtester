@@ -32,7 +32,7 @@ ciffer, markøren står på.
 
 | Fil | Brug |
 |---|---|
-| `dl24_gui.py` | Web-GUI på http://127.0.0.1:8765 |
+| `dl24_gui.py` | Web-GUI, normalt på http://127.0.0.1:8724 (adressen vises i terminalen) |
 | `dl24_easy.py` | Menu i terminalen |
 | `dl24_cli.py` | Kommandoer: `scan`, `monitor`, `on`, `off`, `set-current`, `mppt`, `px100-test` |
 | `examples_mppt_cc.py` | Eksempel på at bruge biblioteket |

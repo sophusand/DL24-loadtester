@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Web-GUI til DL24P. Kører kun lokalt på http://127.0.0.1:8765."""
+"""Web-GUI til DL24P. Kører kun lokalt. Adressen vises i terminalen."""
 
 import asyncio
+import socket
 import threading
 import webbrowser
 from collections import deque
@@ -13,7 +14,7 @@ from flask import Flask, jsonify, request
 
 from dl24p_control import CsvLog, DL24Client, DL24Error, MpptConfig, run_mppt
 
-HOST, PORT = "127.0.0.1", 8765
+HOST, FIRST_PORT = "127.0.0.1", 8724
 app = Flask(__name__)
 
 
@@ -159,7 +160,7 @@ CTL = Controller()
 @app.before_request
 def only_local_page():
     """Afvis andre hjemmesider, der prøver at styre loaden gennem browseren."""
-    if request.host not in (f"{HOST}:{PORT}", f"localhost:{PORT}"):
+    if request.host.rsplit(":", 1)[0] not in (HOST, "localhost"):
         return jsonify(ok=False, error="Ukendt host"), 403
     if request.method == "POST" and not request.is_json:
         return jsonify(ok=False, error="Kræver JSON"), 415
@@ -317,12 +318,29 @@ refresh();
 """
 
 
+def free_port() -> int:
+    """Første ledige port, så GUI'en ikke rammer et andet lokalt program."""
+    for port in range(FIRST_PORT, FIRST_PORT + 50):
+        with socket.socket() as probe:
+            probe.settimeout(0.3)
+            if probe.connect_ex((HOST, port)) == 0:
+                continue  # nogen svarer allerede her
+        with socket.socket() as probe:
+            try:
+                probe.bind((HOST, port))
+                return port
+            except OSError:
+                continue
+    raise SystemExit("Fandt ingen ledig port")
+
+
 def main():
-    url = f"http://{HOST}:{PORT}"
+    port = free_port()
+    url = f"http://{HOST}:{port}"
     print(f"DL24P GUI: {url}  (Ctrl+C stopper)")
     threading.Timer(0.8, webbrowser.open, [url]).start()
     try:
-        app.run(host=HOST, port=PORT, debug=False, threaded=True)
+        app.run(host=HOST, port=port, debug=False, threaded=True)
     finally:
         # Stopper MPPT, som slukker loaden, før forbindelsen lukkes.
         CTL.call(CTL.disconnect(), 30)
