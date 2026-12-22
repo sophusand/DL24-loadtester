@@ -42,8 +42,8 @@ class FakeDL24:
         if p[:2] == b"\xff\x55":
             if p[4] == 0x32:
                 self.on = not self.on
-            elif p[4] in (0x11, 0x12):
-                self.iset = round(max(0, self.iset + (self.button_step if p[4] == 0x11 else -self.button_step)), 2)
+            elif p[4] in (0x33, 0x34):
+                self.iset = round(max(0, self.iset + (self.button_step if p[4] == 0x33 else -self.button_step)), 2)
             return b"\xff\x55\x02\x01\x01\x00\x00\x40"
         if not self.px100:
             return b""

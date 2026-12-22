@@ -48,8 +48,9 @@ class DL24Reading:
 
 
 class DL24Commands:
-    PLUS = 0x11
-    MINUS = 0x12
+    # Fra Atorchs egen E-test-app. DL24P ignorerer 0x11 og 0x12.
+    PLUS = 0x33
+    MINUS = 0x34
     SETUP = 0x31
     ENTER = 0x32
 
@@ -242,7 +243,7 @@ class DL24Client:
             await self._write(self._build_packet(command))
             await asyncio.sleep(0.1)
 
-    async def _px100(self, cmd: int, d1: int = 0, d2: int = 0, timeout: float = 0.7) -> int:
+    async def _px100(self, cmd: int, d1: int = 0, d2: int = 0, timeout: float = 1.5) -> int:
         kind = "ack" if cmd < 0x10 else "value"
         async with self._lock:
             while not self._replies.empty():
