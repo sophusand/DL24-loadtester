@@ -1,91 +1,84 @@
-# DL24P Control Kit (macOS)
+# DL24P Control Kit v2
 
-Ren og genbrugelig mappe til styring af Atorch DL24P via BLE.
+Styr og aflæs en Atorch DL24P over Bluetooth fra Python, med menu, web-GUI, kommandolinje og MPPT.
 
-## Indhold
-
-- `dl24p_control/` – genbrugeligt Python library
-- `dl24_easy.py` – nem menu-app til daglig brug (scan, monitor, MPPT)
-- `dl24_gui.py` – Web-GUI (åbner i browser) med scan/monitor/toggle/MPPT
-- `dl24_cli.py` – nem CLI (`scan`, `monitor`, `quick-on`, `quick-off`)
-- `examples_mppt_cc.py` – eksempel på MPPT-lignende CC-regulering
-- `requirements.txt`
-
-## Quickstart
+## Kom i gang (macOS)
 
 ```bash
-cd /Users/sophusandreassen/Desktop/dl24
+git clone https://github.com/sophusand/DL24-loadtester
+cd DL24-loadtester
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python dl24_cli.py scan
 ```
 
-Scan efter enhed:
+Kræver Python 3.10 eller nyere. På macOS er adressen et langt UUID, ikke `AA:BB:...`.
+
+## Test din DL24P først
+
+v2 styrer helst med PX100-kommandoer, som sætter strømmen direkte. De er kun testet mod en
+simulator, så kontrollér, at din enhed svarer på dem over Bluetooth:
 
 ```bash
-python dl24_cli.py scan --timeout 10
+python dl24_cli.py px100-test --address ADRESSE          # aflæser kun
+python dl24_cli.py px100-test --address ADRESSE --write  # sætter også strømmen kort (load slukket)
 ```
 
-## Nem app (anbefalet)
+Virker det ikke, så brug MPPT med `--buttons`. Så styres der med plus og minus, og skridtet er det
+ciffer, markøren står på.
 
-Start menu-app:
+## Programmer
+
+| Fil | Brug |
+|---|---|
+| `dl24_gui.py` | Web-GUI på http://127.0.0.1:8765 |
+| `dl24_easy.py` | Menu i terminalen |
+| `dl24_cli.py` | Kommandoer: `scan`, `monitor`, `on`, `off`, `set-current`, `mppt`, `px100-test` |
+| `examples_mppt_cc.py` | Eksempel på at bruge biblioteket |
 
 ```bash
-python dl24_easy.py
+python dl24_cli.py monitor --address ADRESSE --csv test.csv
+python dl24_cli.py off --address ADRESSE
+python dl24_cli.py mppt --address ADRESSE --max-current 3 --max-power 50 --seconds 120
 ```
 
-Her kan du vælge:
-- scan og gem adresse
-- quick on/off
-- live monitor (med valgfri CSV logging)
-- MPPT-CC med justerbare parametre
+## MPPT
 
-## GUI app (mest brugervenlig)
+Sæt DL24P i **CC-mode** på selve enheden først. Programmet kan ikke aflæse, hvilken mode den står i.
+
+1. Loaden slukkes, og tomgangsspændingen måles.
+2. Strømmen starter på 0,10 A og ændres et skridt efter hver måling.
+3. Falder effekten mere end deadband, vendes retningen.
+4. Falder spændingen under 30 % af tomgang, sænkes strømmen hurtigt.
+
+Loaden slukkes ved stop, Ctrl+C, fejl og for høj temperatur. Standardgrænserne er 5 A, 140 W og
+75 °C. Sæt dem efter din kilde.
+
+**Hold øje med loaden, når den kører.** Mistes Bluetooth-forbindelsen, eller går computeren ned, kan
+programmet ikke slukke den. Sæt derfor også en cutoff-spænding på selve enheden.
+
+En 3-faset generator skal have en ensretter foran, da DL24P kun kan belaste DC.
+
+## Nyt i v2
+
+- MPPT starter af sig selv og går ikke i stå inden for deadband.
+- `on` og `off` tænder og slukker rigtigt i stedet for at toggle, og resultatet kontrolleres.
+- MPPT slukker altid loaden og har grænser for strøm, effekt, temperatur og spænding.
+- Målinger med forkert checksum og gamle målinger bliver ikke brugt.
+- GUI'en har én fast forbindelse, så to jobs ikke kan køre samtidig, og grafen virker uden internet.
+- Ctrl+C går tilbage til menuen.
+- CSV-filer overskrives ikke. Kolonnerne er ændret: `time` og `setpoint_a` er nye, `crc_ok` er væk.
+- `quick-on` og `quick-off` virker stadig, men er nu rigtig tænd og sluk.
+
+## Test
 
 ```bash
-python dl24_gui.py
+pip install pytest
+pytest
 ```
 
-Der åbnes en lokal webside på `http://127.0.0.1:8765`.
+Testene kører mod en simuleret DL24P, så de kræver ingen hardware.
 
-Brug knapperne i siden:
-- `Scan` finder DL24 og sætter adresse
-- `Quick ON/OFF` toggler output
-- `Start Monitor` læser live data
-- `Start MPPT` kører MPPT-CC loop
-- `Stop` stopper monitor/MPPT
-- `CSV log` gemmer live data til fil
-- Live graf opdateres i vinduet (Volt/Amp)
-
-Live data hver 0.5 s:
-
-```bash
-python dl24_cli.py monitor --address AA:BB:CC:DD:EE:FF --interval 0.5
-```
-
-Hurtig toggle:
-
-```bash
-python dl24_cli.py quick-on --address AA:BB:CC:DD:EE:FF
-python dl24_cli.py quick-off --address AA:BB:CC:DD:EE:FF
-```
-
-MPPT-CC eksempel:
-
-```bash
-python examples_mppt_cc.py --address AA:BB:CC:DD:EE:FF --interval 0.5 --seconds 60
-```
-
-## Brug library i egne projekter
-
-```python
-import asyncio
-from dl24p_control import DL24Client
-
-async def main():
-    async with DL24Client("AA:BB:CC:DD:EE:FF") as dl24:
-        await dl24.toggle_output()
-        await dl24.step_up(2)
-
-asyncio.run(main())
-```
+Protokollen er dokumenteret af [improwis.com](https://www.improwis.com/projects/sw_dl24/) og
+[esphome-atorch-dl24](https://github.com/syssi/esphome-atorch-dl24).

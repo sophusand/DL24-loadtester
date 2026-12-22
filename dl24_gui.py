@@ -1,379 +1,331 @@
 #!/usr/bin/env python3
+"""Web-GUI til DL24P. Kører kun lokalt på http://127.0.0.1:8765."""
 
 import asyncio
-import csv
-import json
 import threading
-import time
 import webbrowser
-from dataclasses import asdict
+from collections import deque
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 from flask import Flask, jsonify, request
 
-from dl24p_control import DL24Client
+from dl24p_control import CsvLog, DL24Client, DL24Error, MpptConfig, run_mppt
 
-
+HOST, PORT = "127.0.0.1", 8765
 app = Flask(__name__)
 
 
-class ControllerState:
+class Controller:
+    """Ejer den ene BLE-forbindelse. Alt BLE-arbejde sker i én asyncio-tråd."""
+
     def __init__(self):
-        self.address = ""
-        self.mode = "idle"
-        self.running = False
-        self.stop_event = threading.Event()
-        self.worker_thread: threading.Thread | None = None
-        self.last_reading = None
-        self.log_lines: list[str] = []
-        self.lock = threading.Lock()
-        self.start_ts = 0.0
-        self.chart_points: list[dict] = []
-        self.max_points = 500
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self.client: DL24Client | None = None
+        self.job: asyncio.Task | None = None
+        self.job_name = "idle"
+        self.log_lines: deque[str] = deque(maxlen=200)
+        self.points: deque[dict] = deque(maxlen=600)
+        self.lock = asyncio.Lock()
 
-    def log(self, message: str):
-        with self.lock:
-            stamp = datetime.now().strftime("%H:%M:%S")
-            self.log_lines.append(f"[{stamp}] {message}")
-            self.log_lines = self.log_lines[-200:]
+    def call(self, coro, timeout: float = 60):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
 
-    def set_reading(self, reading):
-        with self.lock:
-            self.last_reading = reading
-            t_s = time.time() - self.start_ts if self.start_ts else 0.0
-            self.chart_points.append(
-                {
-                    "t": t_s,
-                    "v": reading.voltage,
-                    "a": reading.current,
-                    "w": reading.power,
-                    "temp": reading.temperature,
-                    "crc_ok": reading.crc_ok,
-                }
-            )
-            if len(self.chart_points) > self.max_points:
-                self.chart_points = self.chart_points[-self.max_points :]
+    def log(self, text: str):
+        self.log_lines.append(f"[{datetime.now():%H:%M:%S}] {text}")
+
+    @property
+    def connected(self) -> bool:
+        return self.client is not None and self.client.connected
+
+    def require(self) -> DL24Client:
+        if not self.connected:
+            raise DL24Error("Ikke forbundet")
+        return self.client
+
+    async def scan(self):
+        async with self.lock:
+            return await DL24Client.scan(8)
+
+    async def connect(self, address: str):
+        if not address:
+            raise DL24Error("Adresse mangler")
+        async with self.lock:
+            await self._disconnect()
+            client = DL24Client(address)
+            await client.connect()
+            self.client = client
+            direct = await client.probe_px100()
+            self.log(f"Forbundet til {address}. Direkte styring (PX100): {'ja' if direct else 'nej'}")
+
+    async def _disconnect(self):
+        await self._stop_job()
+        client, self.client = self.client, None
+        if client:
+            await client.close()
+            self.log("Forbindelsen er lukket")
+
+    async def disconnect(self):
+        async with self.lock:
+            await self._disconnect()
+
+    async def _stop_job(self):
+        if self.job and not self.job.done():
+            self.job.cancel()
+        if self.job:
+            await asyncio.gather(self.job, return_exceptions=True)
+        self.job = None
+
+    async def stop_job(self):
+        async with self.lock:
+            await self._stop_job()
+
+    async def output(self, on: bool):
+        # Stop MPPT først, ellers ville den regulere videre.
+        async with self.lock:
+            await self._stop_job()
+            await self.require().set_output(on)
+            self.log("Loaden er tændt" if on else "Loaden er slukket")
+
+    async def set_current(self, amps: float):
+        async with self.lock:
+            await self._stop_job()
+            await self.require().set_current(amps)
+            self.log(f"Strøm sat til {amps:.2f} A")
+
+    async def start(self, name: str, cfg: MpptConfig | None, csv_path: str, buttons: bool):
+        async with self.lock:
+            await self._stop_job()
+            client = self.require()
+            log = CsvLog(csv_path) if csv_path else None
+            if log:
+                self.log(f"Logger til {Path(log.path).resolve()}")
+            self.points.clear()
+            self.job_name = name
+            work = self._mppt(client, cfg, log, buttons) if cfg else self._monitor(client, log)
+            self.job = asyncio.create_task(self._run(name, work, log))
+            await asyncio.sleep(0)  # lad opgaven starte, så oprydningen altid kører
+
+    async def _run(self, name: str, work, log):
+        self.log(f"{name} startet")
+        try:
+            await work
+            self.log(f"{name} færdig")
+        except asyncio.CancelledError:
+            self.log(f"{name} stoppet")
+        except Exception as exc:
+            self.log(f"FEJL: {exc}")
+        finally:
+            self.job_name = "idle"
+            if log:
+                log.close()
+
+    def _add(self, log, t, v, a, w, temp, setpoint=None):
+        self.points.append({"t": t, "v": v, "a": a, "w": w})
+        if log:
+            log.write(t, v, a, w, temp, setpoint)
+
+    async def _monitor(self, client, log):
+        start, seq = monotonic(), client.latest.seq if client.latest else 0
+        while True:
+            r = await client.next_reading(seq)
+            seq = r.seq
+            self._add(log, monotonic() - start, r.voltage, r.current, r.power, r.temperature)
+
+    async def _mppt(self, client, cfg, log, buttons):
+        await run_mppt(
+            client, cfg,
+            lambda s: self._add(log, s.t, s.voltage, s.current, s.power, s.temperature, s.setpoint),
+            buttons,
+        )
+        self.log("Loaden er slukket")
+
+    async def status(self):
+        r = self.client.latest if self.connected else None
+        reading = None
+        if r and r.age < 5:  # vis aldrig gamle tal som om de er friske
+            reading = {"v": r.voltage, "a": r.current, "w": r.power, "temp": r.temperature}
+        return {
+            "connected": self.connected, "mode": self.job_name, "reading": reading,
+            "log": list(self.log_lines), "chart": list(self.points),
+        }
 
 
-STATE = ControllerState()
+CTL = Controller()
 
 
-def stop_worker():
-    with STATE.lock:
-        if STATE.worker_thread and STATE.worker_thread.is_alive():
-            STATE.stop_event.set()
-    thread = STATE.worker_thread
-    if thread and thread.is_alive():
-        thread.join(timeout=2.0)
-    with STATE.lock:
-        STATE.running = False
-        STATE.mode = "idle"
-        STATE.worker_thread = None
+@app.before_request
+def only_local_page():
+    """Afvis andre hjemmesider, der prøver at styre loaden gennem browseren."""
+    if request.host not in (f"{HOST}:{PORT}", f"localhost:{PORT}"):
+        return jsonify(ok=False, error="Ukendt host"), 403
+    if request.method == "POST" and not request.is_json:
+        return jsonify(ok=False, error="Kræver JSON"), 415
 
 
-def start_worker(name: str, fn):
-    stop_worker()
-    STATE.stop_event.clear()
-    with STATE.lock:
-        STATE.mode = name
-        STATE.running = True
-        STATE.start_ts = time.time()
-        STATE.chart_points = []
-    thread = threading.Thread(target=fn, daemon=True)
-    with STATE.lock:
-        STATE.worker_thread = thread
-    thread.start()
+@app.errorhandler(Exception)
+def failed(exc):
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code < 500:
+        return jsonify(ok=False, error=str(exc)), code
+    CTL.log(f"FEJL: {exc or type(exc).__name__}")
+    return jsonify(ok=False, error=str(exc) or type(exc).__name__), 400
 
 
-async def monitor_loop(address: str, interval: float, csv_path: str | None = None):
-    csv_file = None
-    if csv_path:
-        csv_file = Path(csv_path).expanduser()
-        if not csv_file.is_absolute():
-            csv_file = Path.cwd() / csv_file
-
-    async with DL24Client(address) as client:
-        STATE.log(f"Forbundet til {address}")
-        if csv_file and not csv_file.exists():
-            with csv_file.open("w", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                writer.writerow(["t_s", "voltage_v", "current_a", "power_w", "temp_c", "crc_ok"])
-
-        while not STATE.stop_event.is_set():
-            reading = client.latest
-            if reading is not None:
-                STATE.set_reading(reading)
-                if csv_file:
-                    t_s = time.time() - STATE.start_ts
-                    with csv_file.open("a", newline="", encoding="utf-8") as f:
-                        writer = csv.writer(f)
-                        writer.writerow([f"{t_s:.3f}", reading.voltage, reading.current, reading.power, reading.temperature, int(reading.crc_ok)])
-            await asyncio.sleep(interval)
-
-
-async def mppt_loop(address: str, interval: float, deadband_w: float):
-    direction = 1
-    last_power = 0.0
-    initialized = False
-
-    async with DL24Client(address) as client:
-        STATE.log(f"Forbundet til {address}")
-        while not STATE.stop_event.is_set():
-            reading = client.latest
-            if reading is not None:
-                STATE.set_reading(reading)
-
-                if not initialized:
-                    initialized = True
-                    last_power = reading.power
-                else:
-                    delta = reading.power - last_power
-                    if abs(delta) > deadband_w:
-                        if delta < 0:
-                            direction *= -1
-                        if direction > 0:
-                            await client.step_up(1)
-                            STATE.log("MPPT: step +")
-                        else:
-                            await client.step_down(1)
-                            STATE.log("MPPT: step -")
-                    last_power = reading.power
-            await asyncio.sleep(interval)
-
-
-def run_async(coro):
+def number(data: dict, key: str, default: float) -> float:
+    value = data.get(key)
     try:
-        asyncio.run(coro)
-    except Exception as exc:
-        STATE.log(f"Fejl: {exc}")
-    finally:
-        with STATE.lock:
-            STATE.running = False
-            STATE.mode = "idle"
-
-
-@app.get("/")
-def index():
-    return """
-<!doctype html>
-<html>
-<head>
-  <meta charset='utf-8'>
-  <title>DL24P Controller</title>
-  <script src='https://cdn.jsdelivr.net/npm/chart.js'></script>
-  <style>
-    body{font-family:Arial,sans-serif;margin:20px;max-width:1000px}
-    .row{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
-    input,button{padding:8px}
-    #log{height:180px;overflow:auto;background:#111;color:#ddd;padding:10px;border-radius:6px;white-space:pre-wrap}
-    .card{padding:12px;border:1px solid #ddd;border-radius:8px;margin:10px 0}
-  </style>
-</head>
-<body>
-  <h2>DL24P Mac Controller (Web GUI)</h2>
-
-    <div class='card'>
-    <div class='row'>
-      <button onclick='scan()'>Scan</button>
-      <span id='scanResult'></span>
-    </div>
-    <div class='row'>
-      <label>Address</label>
-      <input id='address' size='44' placeholder='BLE address'>
-      <label>Interval</label>
-      <input id='interval' value='0.5' size='6'>
-      <label>Deadband W</label>
-      <input id='deadband' value='0.05' size='6'>
-      <label>CSV</label>
-      <input id='csv' placeholder='fx dl24_log.csv' size='20'>
-    </div>
-    <div class='row'>
-            <button onclick='testConnection()'>Test Connection</button>
-      <button onclick='postAction("toggle")'>Quick ON/OFF</button>
-      <button onclick='postAction("monitor")'>Start Monitor</button>
-      <button onclick='postAction("mppt")'>Start MPPT</button>
-      <button onclick='postAction("stop")'>Stop</button>
-      <strong>Mode: <span id='mode'>idle</span></strong>
-            <strong>Status: <span id='conn'>unknown</span></strong>
-    </div>
-  </div>
-
-  <div class='card'>
-    <div>V: <span id='v'>-</span> | A: <span id='a'>-</span> | W: <span id='w'>-</span> | T: <span id='t'>-</span></div>
-    <canvas id='chart' height='120'></canvas>
-  </div>
-
-  <div class='card'><div id='log'></div></div>
-
-<script>
-let chart;
-function initChart(){
-  const ctx=document.getElementById('chart');
-  chart=new Chart(ctx,{type:'line',data:{labels:[],datasets:[
-    {label:'Volt',data:[],borderColor:'#1976d2',yAxisID:'y1'},
-    {label:'Amp',data:[],borderColor:'#ef6c00',yAxisID:'y2'}
-  ]},options:{animation:false,scales:{y1:{position:'left'},y2:{position:'right'}}}});
-}
-async function scan(){
-  const r=await fetch('/api/scan'); const j=await r.json();
-  document.getElementById('scanResult').textContent = JSON.stringify(j.devices);
-  if(j.devices.length>0){document.getElementById('address').value=j.devices[0][0];}
-}
-async function postAction(mode){
-  const body={
-    address:document.getElementById('address').value.trim(),
-    interval:parseFloat(document.getElementById('interval').value||'0.5'),
-    deadband_w:parseFloat(document.getElementById('deadband').value||'0.05'),
-    csv:document.getElementById('csv').value.trim(),
-  };
-  await fetch('/api/'+mode,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-}
-async function testConnection(){
-    const address=document.getElementById('address').value.trim();
-    const r=await fetch('/api/test_connection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address})});
-    const j=await r.json();
-    const el=document.getElementById('conn');
-    if(j.ok){el.textContent='connected';el.style.color='green';}
-    else{el.textContent='failed';el.style.color='red';}
-}
-async function refresh(){
-  const r=await fetch('/api/status'); const s=await r.json();
-  document.getElementById('mode').textContent=s.mode;
-    const conn=document.getElementById('conn');
-    if(s.running || s.reading){conn.textContent='connected';conn.style.color='green';}
-    else{conn.textContent='idle';conn.style.color='gray';}
-  if(s.reading){
-    document.getElementById('v').textContent=s.reading.voltage.toFixed(3);
-    document.getElementById('a').textContent=s.reading.current.toFixed(3);
-    document.getElementById('w').textContent=s.reading.power.toFixed(3);
-    document.getElementById('t').textContent=s.reading.temperature;
-  }
-  chart.data.labels=s.chart.map(p=>p.t.toFixed(1));
-  chart.data.datasets[0].data=s.chart.map(p=>p.v);
-  chart.data.datasets[1].data=s.chart.map(p=>p.a);
-  chart.update();
-  document.getElementById('log').textContent=s.log.join('\n');
-  document.getElementById('log').scrollTop=999999;
-}
-initChart();
-setInterval(refresh,500);
-</script>
-</body>
-</html>
-"""
-
-
-@app.get("/api/scan")
-def api_scan():
-    devices = asyncio.run(DL24Client.scan(timeout=8.0))
-    if devices:
-        STATE.address = devices[0][0]
-    return jsonify({"devices": devices})
+        return default if value in (None, "") else float(str(value).replace(",", "."))
+    except ValueError:
+        raise DL24Error(f"'{value}' er ikke et tal ({key})") from None
 
 
 @app.get("/api/status")
 def api_status():
-    with STATE.lock:
-        reading = asdict(STATE.last_reading) if STATE.last_reading else None
-        return jsonify(
-            {
-                "address": STATE.address,
-                "mode": STATE.mode,
-                "running": STATE.running,
-                "reading": reading,
-                "log": STATE.log_lines,
-                "chart": STATE.chart_points,
-            }
+    return jsonify(CTL.call(CTL.status()))
+
+
+@app.post("/api/<action>")
+def api_action(action: str):
+    data = request.get_json()
+    csv_path = str(data.get("csv") or "").strip()
+    if action == "scan":
+        return jsonify(ok=True, devices=CTL.call(CTL.scan()))
+    if action == "connect":
+        CTL.call(CTL.connect(str(data.get("address") or "").strip()))
+    elif action == "disconnect":
+        CTL.call(CTL.disconnect())
+    elif action in ("on", "off"):
+        CTL.call(CTL.output(action == "on"))
+    elif action == "current":
+        CTL.call(CTL.set_current(number(data, "amps", 0)))
+    elif action == "monitor":
+        CTL.call(CTL.start("Monitor", None, csv_path, False))
+    elif action == "mppt":
+        d = MpptConfig()
+        cfg = MpptConfig(
+            step_a=number(data, "step", d.step_a), start_a=number(data, "start", d.start_a),
+            max_current=number(data, "max_current", d.max_current),
+            max_power=number(data, "max_power", d.max_power), max_temp=number(data, "max_temp", d.max_temp),
+            deadband_w=number(data, "deadband", d.deadband_w),
         )
+        CTL.call(CTL.start("MPPT", cfg, csv_path, bool(data.get("buttons"))))
+    elif action == "stop":
+        CTL.call(CTL.stop_job())
+    else:
+        return jsonify(ok=False, error="Ukendt handling"), 404
+    return jsonify(ok=True)
 
 
-@app.post("/api/toggle")
-def api_toggle():
-    data = request.get_json(silent=True) or {}
-    address = (data.get("address") or STATE.address or "").strip()
-    if not address:
-        return jsonify({"ok": False, "error": "address missing"}), 400
-
-    def worker():
-        async def run():
-            async with DL24Client(address) as client:
-                await client.toggle_output()
-                STATE.log("Toggle sendt")
-
-        run_async(run())
-
-    start_worker("toggle", worker)
-    return jsonify({"ok": True})
+@app.get("/")
+def index():
+    return PAGE
 
 
-@app.post("/api/monitor")
-def api_monitor():
-    data = request.get_json(silent=True) or {}
-    address = (data.get("address") or STATE.address or "").strip()
-    interval = float(data.get("interval", 0.5))
-    csv_path = (data.get("csv") or "").strip() or None
-    if not address:
-        return jsonify({"ok": False, "error": "address missing"}), 400
-
-    def worker():
-        run_async(monitor_loop(address, interval, csv_path))
-
-    start_worker("monitor", worker)
-    return jsonify({"ok": True})
-
-
-@app.post("/api/mppt")
-def api_mppt():
-    data = request.get_json(silent=True) or {}
-    address = (data.get("address") or STATE.address or "").strip()
-    interval = float(data.get("interval", 0.5))
-    deadband_w = float(data.get("deadband_w", 0.05))
-    if not address:
-        return jsonify({"ok": False, "error": "address missing"}), 400
-
-    def worker():
-        run_async(mppt_loop(address, interval, deadband_w))
-
-    start_worker("mppt", worker)
-    return jsonify({"ok": True})
-
-
-@app.post("/api/stop")
-def api_stop():
-    stop_worker()
-    STATE.log("Stoppet")
-    return jsonify({"ok": True})
-
-
-@app.post("/api/test_connection")
-def api_test_connection():
-    data = request.get_json(silent=True) or {}
-    address = (data.get("address") or STATE.address or "").strip()
-    if not address:
-        return jsonify({"ok": False, "error": "address missing"}), 400
-
-    async def run_test():
-        async with DL24Client(address):
-            await asyncio.sleep(0.2)
-
-    try:
-        asyncio.run(run_test())
-        STATE.log(f"Connection OK: {address}")
-        return jsonify({"ok": True})
-    except Exception as exc:
-        STATE.log(f"Connection FAIL: {exc}")
-        return jsonify({"ok": False, "error": str(exc)}), 500
+PAGE = """<!doctype html>
+<html lang="da"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>DL24P v2</title>
+<style>
+body{font:16px system-ui,sans-serif;margin:20px auto;max-width:960px;padding:0 16px;color:#1c2430}
+.card{border:1px solid #ccd3dc;border-radius:8px;padding:14px;margin:12px 0}
+.row{display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin:8px 0}
+label{display:flex;flex-direction:column;font-size:13px;gap:3px}
+label.check{flex-direction:row;align-items:center}
+input,select,button{font:inherit;padding:7px 9px}input[size="6"]{width:80px}
+.off{background:#b3261e;color:#fff;border:0;border-radius:6px;font-weight:600}
+.big{font-size:28px;font-variant-numeric:tabular-nums;display:flex;gap:28px;flex-wrap:wrap}
+canvas{width:100%;height:260px}#error{color:#b3261e;min-height:1.3em}
+#log{height:170px;overflow:auto;background:#161b22;color:#dde3ea;padding:10px;border-radius:6px;white-space:pre-wrap;font:13px ui-monospace,monospace}
+</style></head><body>
+<h1>DL24P</h1>
+<div class="card">
+ <div class="row"><button data-act="scan">Scan</button><select id="devices" hidden></select>
+  <label>Adresse<input id="address" size="38"></label>
+  <button data-act="connect">Forbind</button><button data-act="disconnect">Afbryd</button>
+  <strong id="conn">Ikke forbundet</strong></div>
+ <div id="error" role="alert"></div>
+</div>
+<div class="card">
+ <div class="big"><span id="v">- V</span><span id="a">- A</span><span id="w">- W</span><span id="temp">- °C</span></div>
+ <div class="row"><button data-act="on">Tænd</button><button class="off" data-act="off">SLUK</button>
+  <label>Strøm A<input id="amps" size="6" value="0.5"></label><button data-act="current">Sæt strøm</button></div>
+</div>
+<div class="card">
+ <div class="row"><label>Skridt A<input id="step" size="6" value="0.05"></label>
+  <label>Max A<input id="max_current" size="6" value="5"></label>
+  <label>Max W<input id="max_power" size="6" value="140"></label>
+  <label>Max °C<input id="max_temp" size="6" value="75"></label>
+  <label>Deadband W<input id="deadband" size="6" value="0.05"></label>
+  <label>CSV-fil<input id="csv" size="16" placeholder="fx test.csv"></label>
+  <label class="check"><input type="checkbox" id="buttons">Knapstyring</label></div>
+ <div class="row"><button data-act="monitor">Start monitor</button><button data-act="mppt">Start MPPT</button>
+  <button data-act="stop">Stop</button><strong id="mode">idle</strong></div>
+ <small>MPPT slukker loaden, når den stopper. Monitor rører den ikke.</small>
+ <canvas id="chart"></canvas>
+</div>
+<div class="card"><div id="log"></div></div>
+<script>
+const $=id=>document.getElementById(id);
+const fields=['address','amps','step','max_current','max_power','max_temp','deadband','csv'];
+async function act(name){
+  $('error').textContent=name==='scan'?'Scanner i 8 sekunder...':'';
+  const body={buttons:$('buttons').checked};
+  for(const f of fields)body[f]=$(f).value.trim();
+  try{
+    const r=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const j=await r.json();
+    $('error').textContent=j.ok?'':j.error;
+    if(j.devices){
+      $('devices').replaceChildren(...j.devices.map(([a,n])=>new Option(n+' ('+a+')',a)));
+      $('devices').hidden=!j.devices.length;
+      if(j.devices.length)$('address').value=j.devices[0][0];
+      else $('error').textContent='Ingen enheder fundet';
+    }
+  }catch(e){$('error').textContent='Ingen kontakt til programmet';}
+}
+document.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>act(b.dataset.act));
+$('devices').onchange=e=>$('address').value=e.target.value;
+function draw(pts){
+  const c=$('chart'),k=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;
+  c.width=W*k;c.height=H*k;const g=c.getContext('2d');g.scale(k,k);g.font='13px system-ui';
+  if(pts.length<2){g.fillStyle='#5b6675';g.fillText('Start monitor eller MPPT for at se en graf',10,24);return;}
+  const t0=pts[0].t,t1=pts.at(-1).t,series=[['v','V','#1565c0'],['a','A','#c75300'],['w','W','#2e7d32']];
+  g.strokeStyle='#dde2e8';for(let i=0;i<5;i++){const y=30+i*(H-55)/4;g.beginPath();g.moveTo(0,y);g.lineTo(W,y);g.stroke();}
+  series.forEach(([key,unit,col],i)=>{
+    const max=Math.max(...pts.map(p=>p[key]),0.001)*1.05;
+    g.strokeStyle=g.fillStyle=col;g.lineWidth=2;g.beginPath();
+    pts.forEach((p,n)=>{const x=(p.t-t0)/(t1-t0||1)*W,y=H-25-p[key]/max*(H-55);n?g.lineTo(x,y):g.moveTo(x,y);});
+    g.stroke();g.fillText(unit+' (top '+max.toFixed(2)+')',8+i*130,16);});
+  g.fillStyle='#5b6675';g.fillText(t0.toFixed(0)+' s',2,H-6);const e=t1.toFixed(0)+' s';g.fillText(e,W-g.measureText(e).width-2,H-6);
+}
+async function refresh(){
+  try{
+    const s=await(await fetch('/api/status')).json(),r=s.reading;
+    $('conn').textContent=s.connected?'Forbundet':'Ikke forbundet';$('conn').style.color=s.connected?'#2e7d32':'#5b6675';
+    $('mode').textContent=s.mode;
+    $('v').textContent=(r?r.v.toFixed(1):'-')+' V';$('a').textContent=(r?r.a.toFixed(3):'-')+' A';
+    $('w').textContent=(r?r.w.toFixed(2):'-')+' W';$('temp').textContent=(r?r.temp:'-')+' °C';
+    draw(s.chart);
+    const text=s.log.join('\\n');if($('log').textContent!==text){$('log').textContent=text;$('log').scrollTop=1e9;}
+  }catch(e){$('conn').textContent='Programmet kører ikke';$('conn').style.color='#b3261e';}
+  setTimeout(refresh,500);
+}
+refresh();
+</script></body></html>
+"""
 
 
 def main():
-    url = "http://127.0.0.1:8765"
-    print(f"Starter DL24 web GUI på {url}")
+    url = f"http://{HOST}:{PORT}"
+    print(f"DL24P GUI: {url}  (Ctrl+C stopper)")
+    threading.Timer(0.8, webbrowser.open, [url]).start()
     try:
-        webbrowser.open(url)
-    except Exception:
-        pass
-    app.run(host="127.0.0.1", port=8765, debug=False)
+        app.run(host=HOST, port=PORT, debug=False, threaded=True)
+    finally:
+        # Stopper MPPT, som slukker loaden, før forbindelsen lukkes.
+        CTL.call(CTL.disconnect(), 30)
 
 
 if __name__ == "__main__":
